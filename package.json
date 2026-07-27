@@ -1,0 +1,17 @@
+{
+  "name": "maps-svg",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Generateur procedural de cartes SVG en vue isometrique, style line art a l'encre.",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "render": "node --experimental-strip-types src/cli/render.ts",
+    "gallery": "node --experimental-strip-types src/cli/gallery.ts",
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.1",
+    "typescript": "^5.9.3"
+  }
+}
