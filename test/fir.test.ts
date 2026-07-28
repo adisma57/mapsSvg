@@ -13,6 +13,7 @@ import { test } from "node:test";
 import { createFir } from "../src/entities/fir.ts";
 import { componentToDocument } from "../src/core/component.ts";
 import { renderSvg } from "../src/core/svg.ts";
+import { PEN_WIDTH } from "../src/core/pen.ts";
 
 const render = (options: Parameters<typeof createFir>[0]): string =>
   renderSvg(componentToDocument(createFir(options)));
@@ -52,7 +53,7 @@ test("l'arbre est pose sur le sol, origine au pied", () => {
   const tree = createFir({ seed: "sol", height: 120, ground: false });
   // La bbox monte au-dessus de l'origine et ne descend pas dessous, a la
   // tolerance du trait et du tremble pres.
-  const margin = Number(tree.meta.strokeWidth) + 2;
+  const margin = Number(tree.meta.penWidth) + 2;
   assert.ok(tree.bbox.y < -100, "le feuillage doit s'elever au-dessus de y = 0");
   assert.ok(
     tree.bbox.y + tree.bbox.height <= margin,
@@ -82,6 +83,48 @@ test("les tailles extremes restent dessinables", () => {
     const svg = render({ seed: `t${height}`, height });
     assert.ok(!svg.includes("NaN"), `NaN a la hauteur ${height}`);
     assert.ok(svg.includes("<path"), `aucun trace a la hauteur ${height}`);
+  }
+});
+
+test("le document n'a qu'UNE SEULE epaisseur de trait", () => {
+  // Contrainte traceur : `stroke-width` n'est pose que sur le groupe racine.
+  for (const options of [
+    {},
+    { style: "tiers" } as const,
+    { texture: "stipple" } as const,
+    { detail: 2 } as const,
+    { shade: 1 } as const,
+    { outlinePasses: 3 } as const,
+    { penWidth: 0.4 } as const,
+  ]) {
+    const svg = render({ seed: "plume", ...options });
+    const widths = [...svg.matchAll(/stroke-width="([^"]+)"/g)].map((m) => m[1]);
+    assert.equal(widths.length, 1, `attendu 1 stroke-width, trouve ${widths.length}`);
+  }
+});
+
+test("le trait est appuye par des passes, jamais epaissi", () => {
+  const simple = createFir({ seed: "passe", outlinePasses: 1, variation: 0 });
+  const double = createFir({ seed: "passe", outlinePasses: 2, variation: 0 });
+
+  const widthOf = (svg: string): string =>
+    (svg.match(/stroke-width="([^"]+)"/)?.[1] ?? "") as string;
+  const a = renderSvg(componentToDocument(simple));
+  const b = renderSvg(componentToDocument(double));
+
+  assert.equal(widthOf(a), widthOf(b), "l'epaisseur ne doit pas changer");
+  assert.ok(b.length > a.length, "la seconde passe ajoute bien du trace");
+  assert.equal(String(simple.penWidth), String(PEN_WIDTH));
+});
+
+test("l'export traceur ne contient aucun remplissage", () => {
+  const svg = renderSvg(
+    componentToDocument(createFir({ seed: "traceur" }), { plot: true }),
+  );
+  const fills = [...svg.matchAll(/fill="([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(fills.length > 0, "l'attribut fill doit rester present");
+  for (const fill of fills) {
+    assert.equal(fill, "none", `remplissage ${fill} interdit a l'export traceur`);
   }
 });
 

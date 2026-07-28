@@ -108,6 +108,8 @@ async function main(): Promise<void> {
   // 3. Balayages de parametres : une ligne par parametre
   const sweeps: Array<[string, number[]]> = [
     ["shade", [0, 0.25, 0.5, 0.75, 1]],
+    ["penWidth", [0.5, 0.75, 1, 1.5, 2]],
+    ["outlinePasses", [1, 2, 3]],
     ["jitter", [0, 0.3, 0.6, 1, 1.6]],
     ["widthRatio", [0.26, 0.34, 0.42, 0.5, 0.6]],
     ["taper", [0.7, 0.85, 1, 1.15, 1.35]],

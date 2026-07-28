@@ -17,8 +17,8 @@ import {
   type Vec2,
   type Vec3,
 } from "./geom.ts";
-import { el, group, num, svgDocument, type SvgNode } from "./svg.ts";
-import { PAPER } from "./ink.ts";
+import { el, group, num, svgDocument, withoutFills, type SvgNode } from "./svg.ts";
+import { PAPER, PEN_WIDTH, penAttrs } from "./pen.ts";
 
 export interface Component {
   /** Identifiant du type d'entite, ex: "fir". */
@@ -35,6 +35,8 @@ export interface Component {
   groundRadius: number;
   /** Hauteur apparente en pixels. */
   height: number;
+  /** Largeur de plume avec laquelle le composant a ete trace. */
+  penWidth: number;
   /** Parametres resolus, utiles au debug et aux variantes. */
   meta: Record<string, unknown>;
 }
@@ -47,7 +49,10 @@ export interface ComponentInit {
   outline: readonly Vec2[];
   groundRadius: number;
   height: number;
+  /** Largeur de plume ; posee une seule fois sur le groupe racine. */
+  penWidth?: number;
   padding?: number;
+  /** Attributs supplementaires du groupe racine (jamais `stroke-width`). */
   attrs?: Record<string, string | number>;
   meta?: Record<string, unknown>;
 }
@@ -60,19 +65,26 @@ export function makeComponent(init: ComponentInit): Component {
     outline,
     groundRadius,
     height,
+    penWidth = PEN_WIDTH,
     padding = 2,
     attrs = {},
     meta = {},
   } = init;
 
+  // `stroke-width` est pose ICI et nulle part ailleurs : c'est ce qui garantit
+  // qu'un composant n'a qu'une seule epaisseur de trait, celle de la plume.
   return {
     kind,
     seed,
-    node: group({ class: kind, "data-seed": seed, ...attrs }, children),
+    node: group(
+      { class: kind, "data-seed": seed, ...attrs, ...penAttrs(penWidth) },
+      children,
+    ),
     bbox: padRect(boundsOf(outline), padding),
     footprint: isoFootprint(groundRadius),
     groundRadius,
     height,
+    penWidth,
     meta,
   };
 }
@@ -112,6 +124,11 @@ export interface PreviewOptions {
   background?: string | null;
   /** Affiche l'origine au sol et l'empreinte : aide au calage des entites. */
   debug?: boolean;
+  /**
+   * Export destine au traceur : aucun remplissage, aucun fond, seuls les
+   * traits que la plume doit parcourir.
+   */
+  plot?: boolean;
 }
 
 /** Enveloppe un composant seul dans un document SVG cadre sur sa bbox. */
@@ -119,9 +136,10 @@ export function componentToDocument(
   component: Component,
   options: PreviewOptions = {},
 ): SvgNode {
-  const { padding = 8, width, background = PAPER, debug = false } = options;
+  const { padding = 8, width, debug = false, plot = false } = options;
+  const background = plot ? null : (options.background ?? PAPER);
   const viewBox = padRect(component.bbox, padding);
-  const children: SvgNode[] = [component.node];
+  const children: SvgNode[] = [plot ? withoutFills(component.node) : component.node];
 
   if (debug) {
     children.push(

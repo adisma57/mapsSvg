@@ -24,7 +24,8 @@ import {
   hatchPolygon,
   type Segment,
 } from "../core/hatch.ts";
-import { INK, PAPER, inkCurve, inkPolygon, inkPolyline, type InkOptions } from "../core/ink.ts";
+import { inkCurve, inkPolyline, strokePasses, type InkOptions } from "../core/ink.ts";
+import { PAPER, PEN_WIDTH, safeSpacing } from "../core/pen.ts";
 import { createRng, type Rng } from "../core/rng.ts";
 import { dotsToPathData, stipplePolygon } from "../core/texture.ts";
 import { group, num, path, type SvgNode } from "../core/svg.ts";
@@ -69,8 +70,16 @@ export interface FirOptions {
   lightAngleDeg?: number;
   /** Amplitude du tremble du trait. 0 = trait geometrique parfait. */
   jitter?: number;
-  /** Epaisseur de trait ; proportionnelle a la hauteur si omise. */
-  strokeWidth?: number;
+  /**
+   * Largeur de la plume, unique pour tout le dessin. Un trait n'est jamais
+   * epaissi : pour l'appuyer, on augmente `outlinePasses`.
+   */
+  penWidth?: number;
+  /**
+   * Nombre de passes du contour exterieur. 2 = deux traits colles, seule
+   * facon d'appuyer un contour avec une plume d'epaisseur fixe.
+   */
+  outlinePasses?: number;
   /** 0 = silhouette nue, 1 = standard, 2 = branches internes suggerees. */
   detail?: 0 | 1 | 2;
   /** Petites touffes d'herbe au pied de l'arbre. */
@@ -91,10 +100,12 @@ const DEFAULTS = {
   trunkWidth: 0.16,
   lean: 0,
   variation: 0.7,
-  texture: "stipple" as FirTexture,
+  texture: "hatch" as FirTexture,
   shade: 0.55,
   lightAngleDeg: -135,
   jitter: 0.22,
+  penWidth: PEN_WIDTH,
+  outlinePasses: 1,
   detail: 1 as 0 | 1 | 2,
   ground: true,
 };
@@ -137,7 +148,8 @@ function resolveOptions(options: FirOptions, rng: Rng): ResolvedFir {
     shade: clamp(auto(options.shade, DEFAULTS.shade, 0.25), 0, 1),
     lightAngleDeg: options.lightAngleDeg ?? DEFAULTS.lightAngleDeg,
     jitter: options.jitter ?? DEFAULTS.jitter,
-    strokeWidth: options.strokeWidth ?? clamp(height * 0.019, 0.7, 3.2),
+    penWidth: options.penWidth ?? DEFAULTS.penWidth,
+    outlinePasses: Math.max(1, Math.round(options.outlinePasses ?? DEFAULTS.outlinePasses)),
     detail: options.detail ?? DEFAULTS.detail,
     ground: options.ground ?? DEFAULTS.ground,
   };
@@ -327,7 +339,19 @@ function shadowDirection(opt: ResolvedFir): Vec2 {
   return normalize({ x: d.x, y: d.y * flatten });
 }
 
-/** Pointilles : la texture de la reference. */
+/**
+ * Echelle de la texture.
+ *
+ * L'ecartement est exprime en largeurs de plume : c'est la plume qui fixe la
+ * finesse possible, pas la taille du sujet. Une legere dependance a la taille
+ * (racine carree) evite qu'un tres grand arbre ne devienne une masse noire.
+ */
+function textureSpacing(opt: ResolvedFir, base: number): number {
+  const size = Math.sqrt(opt.height / DEFAULTS.height);
+  return safeSpacing(opt.penWidth * base * size, opt.penWidth);
+}
+
+/** Pointilles : points et tirets courts, tous a la largeur de la plume. */
 function stippleNodes(
   polygon: readonly Vec2[],
   opt: ResolvedFir,
@@ -335,42 +359,45 @@ function stippleNodes(
   ink: InkOptions,
 ): SvgNode[] {
   if (opt.shade <= 0) return [];
-  const scale = opt.height / DEFAULTS.height;
-  // Le pas ne descend jamais sous quelques epaisseurs de trait, sinon les
-  // marques se touchent et forment un aplat gris sur les petits sujets.
-  const spacing = Math.max(lerp(20, 7.5, opt.shade) * scale, opt.strokeWidth * 5.5);
+  const spacing = Math.max(
+    textureSpacing(opt, lerp(14, 6, opt.shade)),
+    opt.penWidth * 4,
+  );
 
   const marks = stipplePolygon(polygon, {
     rng,
     spacing,
-    edgeMargin: Math.max(opt.strokeWidth * 1.3, spacing * 0.32),
+    edgeMargin: Math.max(opt.penWidth * 1.6, spacing * 0.32),
     shadowDir: shadowDirection(opt),
     bias: 0.38,
     dashRatio: 0.38,
-    dashLength: spacing * 0.28,
+    dashLength: spacing * 0.3,
     dashAngleDeg: 30 + opt.lean,
-    maxMarks: 90,
+    maxMarks: 120,
   });
 
   const nodes: SvgNode[] = [];
   if (marks.dots.length > 0) {
-    nodes.push(
-      path(dotsToPathData(marks.dots), {
-        "stroke-width": num(opt.strokeWidth * 0.85, 3),
-        fill: "none",
-      }),
-    );
+    // Un point = un sous-chemin de longueur nulle : la plume pique et repart.
+    nodes.push(path(dotsToPathData(marks.dots)));
   }
   if (marks.dashes.length > 0) {
     const d = marks.dashes
       .map(([a, b], i) => inkPolyline([a, b], { ...ink, phase: (ink.phase ?? 0) + i * 23 }))
       .join(" ");
-    nodes.push(path(d, { "stroke-width": num(opt.strokeWidth * 0.78, 3), fill: "none" }));
+    nodes.push(path(d));
   }
   return nodes;
 }
 
-/** Hachures : variante plus graphique, alignee sur la pente des branches. */
+/**
+ * Hachures : l'ombrage par defaut.
+ *
+ * Traits paralleles alignes sur la pente des branches, limites au cote oppose
+ * a la lumiere. La valeur (clair/fonce) ne vient QUE de l'ecartement ; au-dela
+ * d'un certain assombrissement on ajoute une seconde famille croisee dans le
+ * coeur de l'ombre plutot que de resserrer jusqu'a l'aplat.
+ */
 function hatchNodes(
   polygon: readonly Vec2[],
   opt: ResolvedFir,
@@ -379,43 +406,50 @@ function hatchNodes(
   angleDeg: number,
 ): SvgNode[] {
   if (opt.shade <= 0) return [];
-  const scale = opt.height / DEFAULTS.height;
-  // Un etage isole est bien plus petit que la silhouette entiere : sans ce
-  // resserrement il n'y tiendrait qu'un ou deux traits.
-  const spacing = Math.max(
-    lerp(9, 3.8, opt.shade) * scale * (opt.style === "tiers" ? 0.7 : 1),
-    opt.strokeWidth * 2.8,
-  );
+
+  const perTier = opt.style === "tiers" ? 0.85 : 1;
+  const spacing = textureSpacing(opt, lerp(7, 3.2, opt.shade) * perTier);
   const shadowDir = shadowDirection(opt);
   const box = boundsOf(polygon);
   const center: Vec2 = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-  // Limite ombre/lumiere legerement decalee vers l'ombre : environ 45 % de la
-  // surface est hachuree, le reste reste blanc.
-  const reach = Math.max(box.width, box.height) * 0.06;
+  // Profondeur mesuree sur la LARGEUR : l'ombre progresse lateralement.
+  const reach = box.width * 0.5;
 
-  const raw = hatchPolygon(polygon, {
-    angleDeg,
-    spacing,
-    inset: spacing * 0.4,
-    lengthJitter: 0.35,
-    skip: 0.1,
-    offsetJitter: 0.18,
-    minLength: 1.6 * scale,
-    rng,
-  });
-  const clipped = clipSegmentsToHalfPlane(
-    raw,
-    { x: center.x + shadowDir.x * reach, y: center.y + shadowDir.y * reach },
-    shadowDir,
-    spacing * 0.9,
-    rng,
-  );
-  if (clipped.length === 0) return [];
+  /** Une famille de traits paralleles, coupee a `depth` dans l'ombre. */
+  const family = (angle: number, step: number, depth: number): Segment[] => {
+    const raw = hatchPolygon(polygon, {
+      angleDeg: angle,
+      spacing: step,
+      inset: step * 0.18,
+      lengthJitter: 0.35,
+      skip: 0.1,
+      offsetJitter: 0.18,
+      minLength: opt.penWidth * 1.2,
+      rng,
+    });
+    return clipSegmentsToHalfPlane(
+      raw,
+      {
+        x: center.x + shadowDir.x * reach * depth,
+        y: center.y + shadowDir.y * reach * depth,
+      },
+      shadowDir,
+      step * 0.9,
+      rng,
+    );
+  };
 
-  const d = clipped
+  const segments = family(angleDeg, spacing, 0.05);
+  if (opt.shade > 0.72) {
+    // Coeur de l'ombre : seconde famille croisee, plus lache.
+    segments.push(...family(angleDeg + 58, spacing * 1.5, 0.45));
+  }
+  if (segments.length === 0) return [];
+
+  const d = segments
     .map(([a, b], i) => inkPolyline([a, b], { ...ink, phase: (ink.phase ?? 0) + i * 13 }))
     .join(" ");
-  return [path(d, { "stroke-width": num(opt.strokeWidth * 0.6, 3), fill: "none" })];
+  return [path(d)];
 }
 
 function textureNodes(
@@ -508,7 +542,7 @@ export function createFir(options: FirOptions = {}): Component {
       .map((t, i) => inkPolyline(tiltAll(t), ink(300 + i * 17, 0.6)))
       .join(" ");
     if (d) {
-      children.push(path(d, { "stroke-width": num(opt.strokeWidth * 0.75, 3), fill: "none" }));
+      children.push(path(d));
       for (const t of tufts) outlinePoints.push(...tiltAll(t));
     }
   }
@@ -517,32 +551,29 @@ export function createFir(options: FirOptions = {}): Component {
     const outline = tiltAll(buildSilhouette(opt, shapeRng));
     outlinePoints.push(...outline);
 
+    // Le contour est le seul trait que l'on peut appuyer, en le repassant.
     children.push(
-      path(inkPolygon(outline, ink(3)), {
-        fill: PAPER,
-        "stroke-width": num(opt.strokeWidth, 3),
-      }),
+      path(
+        strokePasses(outline, opt.outlinePasses, ink(3), {
+          closed: true,
+          penWidth: opt.penWidth,
+        }),
+        { fill: PAPER },
+      ),
     );
 
     if (opt.detail >= 2) {
       const d = buildInnerBranches(opt, detailRng)
         .map((b, i) => inkPolyline(tiltAll(b), ink(400 + i * 29, 0.6)))
         .join(" ");
-      if (d) {
-        children.push(path(d, { "stroke-width": num(opt.strokeWidth * 0.6, 3), fill: "none" }));
-      }
+      if (d) children.push(path(d));
     }
 
     children.push(...textureNodes(outline, opt, textureRng, ink(7, 0.5), 30 + opt.lean));
   } else {
     const trunk = tiltAll(buildTrunk(opt, shapeRng));
     outlinePoints.push(...trunk);
-    children.push(
-      path(inkCurve(trunk, ink(11), false), {
-        fill: PAPER,
-        "stroke-width": num(opt.strokeWidth, 3),
-      }),
-    );
+    children.push(path(inkCurve(trunk, ink(11), false), { fill: PAPER }));
 
     // Du bas vers le haut : chaque etage masque le sommet du precedent.
     for (let i = 0; i < stackedTierCount(opt); i++) {
@@ -551,10 +582,13 @@ export function createFir(options: FirOptions = {}): Component {
       outlinePoints.push(...outline);
 
       const parts: SvgNode[] = [
-        path(inkPolygon(outline, ink(i * 37 + 3)), {
-          fill: PAPER,
-          "stroke-width": num(opt.strokeWidth, 3),
-        }),
+        path(
+          strokePasses(outline, opt.outlinePasses, ink(i * 37 + 3), {
+            closed: true,
+            penWidth: opt.penWidth,
+          }),
+          { fill: PAPER },
+        ),
         ...textureNodes(
           outline,
           opt,
@@ -572,16 +606,14 @@ export function createFir(options: FirOptions = {}): Component {
             const l = detailRng.range(0.2, 0.35) * tier.halfWidth;
             return inkPolyline(
               tiltAll([
-                { x: tip.x + inward * l * 0.15, y: tip.y - opt.strokeWidth },
+                { x: tip.x + inward * l * 0.15, y: tip.y - opt.penWidth },
                 { x: tip.x + inward * l, y: tip.y - l * 0.7 },
               ]),
               ink(i * 71 + k * 19, 0.5),
             );
           })
           .join(" ");
-        if (d) {
-          parts.push(path(d, { "stroke-width": num(opt.strokeWidth * 0.6, 3), fill: "none" }));
-        }
+        if (d) parts.push(path(d));
       }
 
       children.push(group({ class: "fir-tier", "data-tier": i }, parts));
@@ -598,14 +630,8 @@ export function createFir(options: FirOptions = {}): Component {
     outline: outlinePoints,
     groundRadius: m.maxHalf * 0.8,
     height: bounds.height,
-    padding: opt.strokeWidth + opt.jitter * 2,
-    attrs: {
-      fill: "none",
-      stroke: INK,
-      "stroke-width": num(opt.strokeWidth, 3),
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round",
-    },
+    penWidth: opt.penWidth,
+    padding: opt.penWidth * opt.outlinePasses + opt.jitter * 2,
     meta: { ...opt },
   });
 }
@@ -620,7 +646,11 @@ export const FIR_PRESETS: Record<string, FirOptions> = {
   esquisse: { jitter: 0.7, shade: 0.3, ground: false },
   net: { jitter: 0, shade: 0.5 },
   detaille: { detail: 2, shade: 0.7, height: 140 },
-  hachure: { texture: "hatch", shade: 0.55 },
+  // Contour appuye : deux passes collees, jamais un trait plus epais.
+  "contour-appuye": { outlinePasses: 2 },
+  "ombre-dense": { shade: 0.9 },
+  pointille: { texture: "stipple" },
+  nu: { texture: "none", ground: false },
   etages: { style: "tiers", height: 140, shade: 0.55 },
-  "etages-hachures": { style: "tiers", texture: "hatch", height: 140, shade: 0.6 },
+  "etages-pointilles": { style: "tiers", texture: "stipple", height: 140 },
 };

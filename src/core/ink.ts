@@ -10,11 +10,8 @@
 
 import { createFractalNoise1D, type Noise1D } from "./noise.ts";
 import { len, lerpVec, normalize, type Vec2 } from "./geom.ts";
+import { PEN_WIDTH } from "./pen.ts";
 import { num } from "./svg.ts";
-
-/** Palette encre : noir sur blanc, seule la densite de hachures fait l'ombre. */
-export const INK = "#1c1c1c";
-export const PAPER = "#ffffff";
 
 export interface InkOptions {
   /** Amplitude du tremble en unites de dessin (0 = trait parfaitement net). */
@@ -29,6 +26,11 @@ export interface InkOptions {
   seed?: number | string;
   /** Decalage de phase, pour que deux contours ne tremblent pas a l'identique. */
   phase?: number;
+  /**
+   * Deport constant le long de la normale gauche, en unites de dessin.
+   * Sert a poser une seconde passe collee a la premiere (voir `strokePasses`).
+   */
+  offset?: number;
 }
 
 interface ResolvedInk {
@@ -37,6 +39,7 @@ interface ResolvedInk {
   frequency: number;
   noise: Noise1D;
   phase: number;
+  offset: number;
 }
 
 function resolve(options: InkOptions = {}): ResolvedInk {
@@ -46,6 +49,7 @@ function resolve(options: InkOptions = {}): ResolvedInk {
     frequency: options.frequency ?? 0.09,
     noise: options.noise ?? createFractalNoise1D(options.seed ?? "ink"),
     phase: options.phase ?? 0,
+    offset: options.offset ?? 0,
   };
 }
 
@@ -67,9 +71,9 @@ export function jitterPolyline(
   let arc = 0;
 
   const offsetAt = (p: Vec2, dir: Vec2, distance: number): Vec2 => {
-    if (opt.jitter === 0) return p;
-    const n = opt.noise((distance + opt.phase) * opt.frequency);
-    const d = n * opt.jitter;
+    if (opt.jitter === 0 && opt.offset === 0) return p;
+    const n = opt.jitter === 0 ? 0 : opt.noise((distance + opt.phase) * opt.frequency);
+    const d = n * opt.jitter + opt.offset;
     // normale gauche du vecteur direction
     return { x: p.x - dir.y * d, y: p.y + dir.x * d };
   };
@@ -152,4 +156,38 @@ export function inkCurve(
 /** Segment simple tremble. */
 export function inkSegment(a: Vec2, b: Vec2, options?: InkOptions): string {
   return inkPolyline([a, b], options);
+}
+
+/**
+ * Appuie un trait SANS l'epaissir : la plume repasse a cote.
+ *
+ * L'epaisseur de trait etant unique et imposee par la plume, la seule facon
+ * d'obtenir un trait plus gras est de le tracer plusieurs fois, chaque passe
+ * decalee d'une largeur de plume vers l'interieur. Les passes se touchent
+ * exactement, sans recouvrement ni interstice.
+ *
+ * `side` vaut +1 ou -1 selon le cote ou empiler les passes ; pour un contour
+ * ferme parcouru dans le sens horaire, -1 empile vers l'interieur.
+ */
+export function strokePasses(
+  points: readonly Vec2[],
+  passes: number,
+  options: InkOptions = {},
+  { closed = false, smooth = false, penWidth = PEN_WIDTH, side = -1 } = {},
+): string {
+  const count = Math.max(1, Math.round(passes));
+  const parts: string[] = [];
+
+  for (let i = 0; i < count; i++) {
+    // Chaque passe reprend le meme tremble (meme phase) et n'est deportee que
+    // d'une largeur de plume : les passes restent parfaitement collees.
+    const pass: InkOptions = {
+      ...options,
+      offset: (options.offset ?? 0) + side * i * penWidth,
+    };
+    if (smooth) parts.push(inkCurve(points, pass, closed));
+    else if (closed) parts.push(inkPolygon(points, pass));
+    else parts.push(inkPolyline(points, pass));
+  }
+  return parts.join(" ");
 }

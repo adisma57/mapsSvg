@@ -12,7 +12,17 @@ import { renderSvg } from "../core/svg.ts";
 import { getEntity } from "../entities/index.ts";
 import { parseArgs, pickOptions } from "./args.ts";
 
-const CLI_KEYS = ["kind", "preset", "out", "outDir", "count", "debug", "previewWidth", "help"];
+const CLI_KEYS = [
+  "kind",
+  "preset",
+  "out",
+  "outDir",
+  "count",
+  "debug",
+  "previewWidth",
+  "plot",
+  "help",
+];
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
@@ -29,6 +39,7 @@ async function main(): Promise<void> {
         "  --out <fichier>     fichier de sortie (une seule variante)",
         "  --outDir <dossier>  dossier de sortie (defaut: out)",
         "  --debug             affiche origine, empreinte et bbox",
+        "  --plot              export traceur : aucun remplissage, aucun fond",
         "  --previewWidth <n>  largeur de rendu du SVG",
         "",
         "Toute autre option --cle valeur est transmise au generateur.",
@@ -41,6 +52,7 @@ async function main(): Promise<void> {
   const entity = getEntity(kind);
   const count = Number(args.count ?? 1);
   const debug = Boolean(args.debug ?? false);
+  const plot = Boolean(args.plot ?? false);
   const previewWidth = args.previewWidth ? Number(args.previewWidth) : undefined;
 
   const preset = args.preset ? entity.presets[String(args.preset)] : undefined;
@@ -57,7 +69,7 @@ async function main(): Promise<void> {
   for (let i = 0; i < count; i++) {
     const seed = count === 1 ? baseSeed : `${baseSeed}-${i + 1}`;
     const component = entity.create({ ...preset, ...overrides, seed });
-    const doc = componentToDocument(component, { debug, width: previewWidth });
+    const doc = componentToDocument(component, { debug, plot, width: previewWidth });
     const svg = renderSvg(doc);
 
     const file =

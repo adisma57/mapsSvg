@@ -120,6 +120,24 @@ export function svgDocument(children: SvgNode[], options: SvgDocumentOptions): S
   );
 }
 
+/**
+ * Copie de l'arbre sans aucun remplissage.
+ *
+ * Le blanc opaque sert a l'occlusion A L'ECRAN. Un traceur ne peut rien
+ * remplir : pour un export destine a la machine, on ne garde que les traits.
+ * Les recouvrements entre entites redeviennent alors visibles ; c'est au
+ * compositeur de la carte de les resoudre geometriquement.
+ */
+export function withoutFills(node: SvgNode): SvgNode {
+  const attrs = { ...node.attrs };
+  if ("fill" in attrs) attrs.fill = "none";
+  return {
+    ...node,
+    attrs,
+    children: node.children.map(withoutFills),
+  };
+}
+
 export function renderSvg(node: SvgNode): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n${serialize(node)}\n`;
 }

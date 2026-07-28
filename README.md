@@ -2,7 +2,10 @@
 
 Générateur procédural de cartes SVG en vue isométrique, dans un style *line art*
 à l'encre : noir sur blanc, aucun aplat, le volume est porté uniquement par la
-densité des traits et des pointillés.
+densité des hachures.
+
+**Le dessin est destiné à un traceur (plotter).** Cette contrainte gouverne
+toute l'architecture — voir « Règles de la plume » ci-dessous.
 
 Le projet se construit entité par entité. Chaque sous-entité (sapin, maison,
 rocher, pont, rivière…) est un générateur autonome et testable ; l'assemblage de
@@ -24,10 +27,40 @@ npm run render -- --kind fir --seed 42 --out out/sapin.svg
 # une planche de contact : variantes, diversité, balayages de paramètres,
 # et une petite forêt isométrique
 npm run gallery -- --kind fir --count 24 --out out/gallery.html
+
+# export destiné à la machine : aucun remplissage, aucun fond
+npm run render -- --kind fir --seed 42 --plot --out out/sapin-plot.svg
 ```
 
 Node 22+ suffit : les fichiers TypeScript sont exécutés directement
 (`--experimental-strip-types`), il n'y a pas d'étape de build.
+
+## Règles de la plume
+
+1. **Une seule épaisseur de trait dans tout le document.** C'est celle de la
+   plume physique. L'attribut `stroke-width` est posé **une seule fois**, sur le
+   groupe racine du composant (`penAttrs`, dans `src/core/pen.ts`) ; aucun tracé
+   ne porte le sien. Un test le vérifie sur toutes les combinaisons d'options :
+   il doit y avoir exactement un `stroke-width` par document.
+2. **Pour appuyer un trait, on le repasse.** `strokePasses` retrace le contour
+   `n` fois, chaque passe décalée d'exactement une largeur de plume vers
+   l'intérieur : les passes se touchent, sans recouvrement ni interstice. Voir
+   l'option `outlinePasses` et le preset `contour-appuye`.
+3. **La valeur ne vient que de l'écartement.** Clair ou foncé se règle par
+   l'espacement des hachures, jamais par l'épaisseur ni par un gris. Au-delà
+   d'un certain assombrissement (`shade > 0.72`), une seconde famille croisée
+   apparaît dans le cœur de l'ombre plutôt que de resserrer jusqu'à l'aplat.
+   `safeSpacing` empêche deux traits parallèles de se toucher.
+4. **Les écartements sont exprimés en largeurs de plume**, pas en fraction de
+   l'objet : c'est la plume qui fixe la finesse possible. Une légère dépendance
+   à la taille (en racine carrée) évite qu'un très grand sujet ne vire à la
+   masse noire.
+5. **`--plot` produit la géométrie pure** : aucun remplissage, aucun fond.
+
+Le blanc opaque n'est qu'un outil d'occlusion **à l'écran**. Un traceur ne
+remplit rien : en mode `--plot`, les recouvrements entre entités redeviennent
+visibles. Les résoudre géométriquement (élimination des parties cachées) est un
+travail à faire au niveau du compositeur de carte, pas des entités.
 
 ## Le générateur de sapins
 
@@ -50,9 +83,10 @@ Deux morphologies :
 - **`tiers`** — étages triangulaires empilés, remplis en blanc opaque et se
   masquant les uns les autres. Plus riche, pour les sujets de premier plan.
 
-Deux textures : `stipple` (points et tirets courts, celle de la référence),
-`hatch` (hachures parallèles alignées sur la pente des branches), ou `none`.
-Dans les deux cas la texture se pose du côté opposé à la lumière.
+Deux textures : `hatch` (défaut — hachures parallèles alignées sur la pente des
+branches, croisées dans le cœur de l'ombre), `stipple` (points et tirets courts,
+tous tracés à la largeur de la plume), ou `none`. Dans les deux cas la texture se
+pose du côté opposé à la lumière.
 
 ### Paramètres principaux
 
@@ -67,6 +101,8 @@ Dans les deux cas la texture se pose du côté opposé à la lumière.
 | `droop` | `0.12` | Plongée des pointes de branches. |
 | `shade` | `0.55` | Densité de la texture d'ombre, 0 à 1. |
 | `jitter` | `0.22` | Tremblé du trait ; `0` donne un tracé géométrique exact. |
+| `penWidth` | `1` | Largeur de plume, unique pour tout le composant. |
+| `outlinePasses` | `1` | Passes du contour ; `2` = deux traits collés. |
 | `variation` | `0.7` | Dispersion des paramètres **non fournis** (voir ci-dessous). |
 | `detail` | `1` | `0` silhouette nue, `1` standard, `2` branches internes. |
 | `lightAngleDeg` | `-135` | Direction de la lumière (haut-gauche par défaut). |
@@ -82,8 +118,8 @@ respecté à l'identique. `variation: 0` fige tout et redonne exactement l'arbre
 par défaut.
 
 Des variantes prêtes à l'emploi sont exposées dans `FIR_PRESETS` (`jeune`,
-`eleve`, `trapu`, `fleche`, `esquisse`, `net`, `detaille`, `hachure`, `etages`…),
-utilisables en CLI via `--preset`.
+`eleve`, `trapu`, `fleche`, `esquisse`, `net`, `detaille`, `contour-appuye`,
+`ombre-dense`, `pointille`, `nu`, `etages`…), utilisables en CLI via `--preset`.
 
 ## Architecture
 
@@ -93,7 +129,8 @@ src/
     rng.ts         PRNG déterministe (mulberry32) + sous-générateurs isolés
     noise.ts       bruit de valeur 1D, cohérent, pour le trait tremblé
     geom.ts        vecteurs, projection isométrique, tests polygonaux
-    ink.ts         géométrie exacte -> chemins SVG « à la plume »
+    pen.ts         la plume : épaisseur unique, écartements sûrs, encre
+    ink.ts         géométrie exacte -> chemins SVG « à la plume », passes
     hatch.ts       remplissage par traits parallèles (scanline) + demi-plan
     texture.ts     pointillés (points et tirets) à l'intérieur d'un polygone
     svg.ts         mini modèle de document SVG + sérialisation
@@ -105,7 +142,7 @@ src/
     render.ts      rend une entité en fichier SVG
     gallery.ts     planche de contact HTML
 test/
-  fir.test.ts      déterminisme, respect des paramètres, calage au sol
+  fir.test.ts      déterminisme, épaisseur unique, export traceur, calage au sol
 ```
 
 ### Le contrat `Component`
@@ -123,6 +160,7 @@ interface Component {
   footprint: Vec2[];   // empreinte au sol projetée, pour l'implantation
   groundRadius: number;// rayon au sol (unités monde), espacement et collisions
   height: number;
+  penWidth: number;    // épaisseur unique du tracé
   meta: Record<string, unknown>; // paramètres résolus
 }
 ```
@@ -140,15 +178,14 @@ ce mécanisme sur une forêt.
 - Projection isométrique vraie, axes du sol à 30° : une hauteur `z` se lit
   directement en pixels vers le haut. Les entités sont donc dessinées **de
   face**, la projection ne servant qu'à les *poser* sur le terrain.
-- Une seule couleur d'encre, un remplissage blanc opaque pour les occlusions.
-- L'épaisseur de trait est proportionnelle à la hauteur par défaut ; sur une
-  carte, passer un `strokeWidth` explicite pour garder un trait uniforme d'un
-  bout à l'autre du dessin.
+- Une seule couleur d'encre, une seule épaisseur, un remplissage blanc opaque
+  pour les occlusions à l'écran uniquement.
 
 ## Ajouter une entité
 
 1. Créer `src/entities/<nom>.ts` exposant `create<Nom>(options): Component`,
-   construit avec `makeComponent`.
+   construit avec `makeComponent` — qui pose le `stroke-width` unique. Ne jamais
+   écrire `stroke-width` sur un tracé.
 2. L'enregistrer dans `src/entities/index.ts` (`ENTITIES`) avec ses presets.
 3. `npm run gallery -- --kind <nom>` pour juger le style sur une planche.
 
