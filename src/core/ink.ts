@@ -8,7 +8,7 @@
  * geometrie d'origine.
  */
 
-import { createFractalNoise1D, type Noise1D } from "./noise.ts";
+import { createFractalNoise1D, createNoise1D, type Noise1D } from "./noise.ts";
 import { len, lerpVec, normalize, type Vec2 } from "./geom.ts";
 import { PEN_WIDTH } from "./pen.ts";
 import { num } from "./svg.ts";
@@ -31,6 +31,17 @@ export interface InkOptions {
    * Sert a poser une seconde passe collee a la premiere (voir `strokePasses`).
    */
   offset?: number;
+  /**
+   * Proportion du trace ou la plume se leve, 0 a 1. Un trait a la main n'est
+   * jamais continu : ces respirations sont ce qui le distingue le plus
+   * nettement d'un trace machine.
+   */
+  gaps?: number;
+  /**
+   * Depassement aux extremites, en unites de dessin. Sur un contour ferme, le
+   * trait revient croiser son point de depart au lieu de se refermer pile.
+   */
+  overshoot?: number;
 }
 
 interface ResolvedInk {
@@ -40,16 +51,25 @@ interface ResolvedInk {
   noise: Noise1D;
   phase: number;
   offset: number;
+  gaps: number;
+  gapNoise: Noise1D;
+  overshoot: number;
 }
 
 function resolve(options: InkOptions = {}): ResolvedInk {
+  const seed = options.seed ?? "ink";
   return {
     jitter: options.jitter ?? 0.5,
     sampleStep: options.sampleStep ?? 3,
-    frequency: options.frequency ?? 0.09,
-    noise: options.noise ?? createFractalNoise1D(options.seed ?? "ink"),
+    // Basse frequence : la ligne DERIVE lentement au lieu de vibrer. C'est la
+    // derive, pas le grain fin, qui donne le geste.
+    frequency: options.frequency ?? 0.035,
+    noise: options.noise ?? createFractalNoise1D(seed, 3, 0.5),
     phase: options.phase ?? 0,
     offset: options.offset ?? 0,
+    gaps: options.gaps ?? 0,
+    gapNoise: createNoise1D(`${seed}::gaps`),
+    overshoot: options.overshoot ?? 0,
   };
 }
 
@@ -95,6 +115,86 @@ export function jitterPolyline(
     }
   }
   return out;
+}
+
+/**
+ * Trace tremble, fragmente par les levees de plume.
+ *
+ * Retourne une liste de traits : un trait continu si `gaps` vaut 0, plusieurs
+ * morceaux sinon. Les trous sont tires dans un bruit coherent, donc ils ont
+ * une longueur naturelle au lieu d'etre des pixels manquants isoles.
+ */
+export function inkRuns(
+  points: readonly Vec2[],
+  options: InkOptions = {},
+  closed = false,
+): Vec2[][] {
+  const opt = resolve(options);
+  const samples = jitterPolyline(points, options, closed);
+  if (samples.length < 2) return samples.length ? [samples] : [];
+
+  let runs: Vec2[][] = [];
+  if (opt.gaps <= 0) {
+    runs = [samples];
+  } else {
+    // Le seuil convertit la proportion demandee en niveau de bruit.
+    const threshold = -1 + 2 * Math.min(0.6, opt.gaps);
+    let current: Vec2[] = [];
+    let arc = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const p = samples[i] as Vec2;
+      if (i > 0) {
+        const prev = samples[i - 1] as Vec2;
+        arc += len({ x: p.x - prev.x, y: p.y - prev.y });
+      }
+      const down = opt.gapNoise((arc + opt.phase) * 0.055) > threshold;
+      if (down) {
+        current.push(p);
+      } else if (current.length > 1) {
+        runs.push(current);
+        current = [];
+      } else {
+        current = [];
+      }
+    }
+    if (current.length > 1) runs.push(current);
+    if (runs.length === 0) runs = [samples];
+  }
+
+  // Contour ferme d'un seul tenant : au lieu de se refermer pile, le trait
+  // repasse un peu au-dela de son point de depart.
+  if (closed && runs.length === 1 && opt.overshoot > 0) {
+    const run = runs[0] as Vec2[];
+    const extra: Vec2[] = [];
+    let travelled = 0;
+    for (let i = 0; i < run.length - 1 && travelled < opt.overshoot; i++) {
+      const a = run[i] as Vec2;
+      const b = run[i + 1] as Vec2;
+      extra.push(a);
+      travelled += len({ x: b.x - a.x, y: b.y - a.y });
+    }
+    runs = [[...run, ...extra]];
+  } else if (!closed && opt.overshoot > 0) {
+    // Trait ouvert : la plume depasse legerement, comme un geste lance.
+    for (const run of runs) {
+      if (run.length < 2) continue;
+      const last = run[run.length - 1] as Vec2;
+      const before = run[run.length - 2] as Vec2;
+      const dir = normalize({ x: last.x - before.x, y: last.y - before.y });
+      const k = opt.overshoot * (0.4 + 0.6 * Math.abs(opt.noise(opt.phase * 0.7)));
+      run.push({ x: last.x + dir.x * k, y: last.y + dir.y * k });
+    }
+  }
+
+  return runs;
+}
+
+/** Assemble plusieurs traits en un seul attribut `d`. */
+export function runsToPath(runs: readonly Vec2[][], closeSingle = false): string {
+  return runs
+    .map((run, i) => polylineToPath(run, closeSingle && runs.length === 1 && i === 0))
+    .filter(Boolean)
+    .join(" ");
 }
 
 /** Chemin en segments droits (contours anguleux). */

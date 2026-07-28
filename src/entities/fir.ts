@@ -1,30 +1,58 @@
 /**
  * Generateur de sapins.
  *
- * Deux morphologies, meme contrat :
+ * Ce qui distingue un dessin d'un trace machine tient a trois choses, et le
+ * generateur les traite comme des regles, pas comme des reglages :
  *
- *  - "silhouette" (defaut, celle de la reference) : UN seul contour ferme.
- *    Depuis la fleche, chaque flanc descend en diagonale vers une pointe de
- *    branche, remonte brievement vers l'interieur (l'encoche), puis repart
- *    plus bas et plus large. Le bas se referme par deux obliques qui
- *    rejoignent un tronc court. Silhouette lisible meme a 20 px de haut.
+ *  1. AUCUNE SYMETRIE. Les deux flancs sont tires independamment : largeurs,
+ *     hauteurs de pointes, profondeurs d'encoches different d'un cote a
+ *     l'autre. Un arbre miroir se reconnait immediatement (`asymmetry: 0`
+ *     retablit le miroir si on en veut un).
+ *  2. AUCUNE ARETE DROITE. Chaque descente vers une pointe est galbee, chaque
+ *     dessous de branche s'affaisse. Une branche ne va jamais en ligne droite.
+ *  3. L'OMBRE SUIT LA FORME. Elle n'est pas un remplissage calcule mais des
+ *     traits suspendus sous chaque etage de branches, dans le sens de la
+ *     branche, longs pres de la pointe et courts pres du tronc — la maniere
+ *     dont on ombre reellement un conifere a la plume.
  *
- *  - "tiers" : etages triangulaires empiles, remplis en blanc opaque et se
- *    masquant les uns les autres. Plus riche, pour les arbres de premier plan.
+ * S'y ajoute le geste : derive lente du trait, levees de plume, depassement au
+ * point de fermeture.
  *
- * Dans les deux cas la matiere vient d'une texture (pointilles ou hachures)
- * posee du cote oppose a la lumiere. Aucun aplat de gris.
+ * Deux morphologies partagent ce contrat : "silhouette" (defaut, un seul
+ * contour ferme, lisible jusqu'a ~20 px) et "tiers" (etages empiles opaques,
+ * pour les sujets de premier plan).
  */
 
 import { makeComponent, type Component } from "../core/component.ts";
-import { boundsOf, clamp, lerp, normalize, rotate, toRad, type Vec2 } from "../core/geom.ts";
+import {
+  boundsOf,
+  clamp,
+  distanceToPolygon,
+  len,
+  lerp,
+  lerpVec,
+  normalize,
+  pointInPolygon,
+  rotate,
+  sub,
+  toRad,
+  type Vec2,
+} from "../core/geom.ts";
 import {
   clipSegmentsToHalfPlane,
   dirFromAngle,
   hatchPolygon,
   type Segment,
 } from "../core/hatch.ts";
-import { inkCurve, inkPolyline, strokePasses, type InkOptions } from "../core/ink.ts";
+import {
+  inkCurve,
+  inkPolyline,
+  inkRuns,
+  jitterPolyline,
+  polylineToPath,
+  runsToPath,
+  type InkOptions,
+} from "../core/ink.ts";
 import { PAPER, PEN_WIDTH, safeSpacing } from "../core/pen.ts";
 import { createRng, type Rng } from "../core/rng.ts";
 import { dotsToPathData, stipplePolygon } from "../core/texture.ts";
@@ -51,6 +79,13 @@ export interface FirOptions {
   notchRise?: number;
   /** Plongee des pointes de branches, en fraction de la hauteur d'etage. */
   droop?: number;
+  /** Galbe des aretes : 0 = segments droits, 0.2 = branches tres cintrees. */
+  bow?: number;
+  /**
+   * Divergence entre les deux flancs, 0 a 1. A 0 l'arbre est parfaitement
+   * miroir — ce qui se voit tout de suite.
+   */
+  asymmetry?: number;
   /** Hauteur du tronc visible, en fraction de la hauteur totale. */
   trunkRatio?: number;
   /** Largeur du tronc, en fraction de la demi-largeur du feuillage. */
@@ -64,12 +99,16 @@ export interface FirOptions {
   variation?: number;
   /** Nature du remplissage. */
   texture?: FirTexture;
-  /** Densite de la texture d'ombre, 0 (aucune) a 1 (dense). */
+  /** Densite de l'ombre, 0 (aucune) a 1 (dense). */
   shade?: number;
   /** Direction d'ou vient la lumiere, en degres ecran. -135 = haut-gauche. */
   lightAngleDeg?: number;
-  /** Amplitude du tremble du trait. 0 = trait geometrique parfait. */
+  /** Amplitude de la derive du trait. 0 = trait geometrique parfait. */
   jitter?: number;
+  /** Proportion du contour ou la plume se leve, 0 a 1. */
+  gaps?: number;
+  /** Depassement au point de fermeture du contour, en largeurs de plume. */
+  overshoot?: number;
   /**
    * Largeur de la plume, unique pour tout le dessin. Un trait n'est jamais
    * epaissi : pour l'appuyer, on augmente `outlinePasses`.
@@ -95,7 +134,9 @@ const DEFAULTS = {
   taper: 0.85,
   notchDepth: 0.52,
   notchRise: 0.15,
-  droop: 0.12,
+  droop: 0.22,
+  bow: 0.06,
+  asymmetry: 1,
   trunkRatio: 0.07,
   trunkWidth: 0.16,
   lean: 0,
@@ -103,7 +144,9 @@ const DEFAULTS = {
   texture: "hatch" as FirTexture,
   shade: 0.55,
   lightAngleDeg: -135,
-  jitter: 0.22,
+  jitter: 0.5,
+  gaps: 0.05,
+  overshoot: 2,
   penWidth: PEN_WIDTH,
   outlinePasses: 1,
   detail: 1 as 0 | 1 | 2,
@@ -141,6 +184,8 @@ function resolveOptions(options: FirOptions, rng: Rng): ResolvedFir {
     notchDepth: clamp(auto(options.notchDepth, DEFAULTS.notchDepth, 0.16), 0.1, 0.75),
     notchRise: clamp(auto(options.notchRise, DEFAULTS.notchRise, 0.3), 0, 0.6),
     droop: auto(options.droop, DEFAULTS.droop, 0.4),
+    bow: auto(options.bow, DEFAULTS.bow, 0.3),
+    asymmetry: clamp(options.asymmetry ?? DEFAULTS.asymmetry, 0, 1),
     trunkRatio: auto(options.trunkRatio, DEFAULTS.trunkRatio, 0.25),
     trunkWidth: auto(options.trunkWidth, DEFAULTS.trunkWidth, 0.2),
     lean: options.lean ?? rng.jitter(2 * v),
@@ -148,6 +193,8 @@ function resolveOptions(options: FirOptions, rng: Rng): ResolvedFir {
     shade: clamp(auto(options.shade, DEFAULTS.shade, 0.25), 0, 1),
     lightAngleDeg: options.lightAngleDeg ?? DEFAULTS.lightAngleDeg,
     jitter: options.jitter ?? DEFAULTS.jitter,
+    gaps: clamp(options.gaps ?? DEFAULTS.gaps, 0, 1),
+    overshoot: options.overshoot ?? DEFAULTS.overshoot,
     penWidth: options.penWidth ?? DEFAULTS.penWidth,
     outlinePasses: Math.max(1, Math.round(options.outlinePasses ?? DEFAULTS.outlinePasses)),
     detail: options.detail ?? DEFAULTS.detail,
@@ -181,57 +228,228 @@ function metricsOf(opt: ResolvedFir): Metrics {
 // Style "silhouette"
 // ---------------------------------------------------------------------------
 
+/** Un etage de branches, vu d'un seul cote de l'arbre. */
+interface Branch {
+  /** Point de depart de la descente : la fleche, ou l'encoche du dessus. */
+  from: Vec2;
+  /** Pointe exterieure de la branche. */
+  tip: Vec2;
+  /** Creux interieur qui la separe de l'etage suivant. */
+  notch: Vec2;
+}
+
 /**
- * Contour ferme complet, parcouru dans le sens horaire depuis la fleche :
- * flanc droit vers le bas, tronc, puis flanc gauche vers le haut.
+ * Arete galbee entre deux points.
+ *
+ * `sign` choisit le cote du gonflement. Une branche de conifere n'est jamais
+ * rectiligne : elle part du tronc, s'affaisse, puis se releve legerement a la
+ * pointe.
  */
-function buildSilhouette(opt: ResolvedFir, rng: Rng): Vec2[] {
+function bowedEdge(a: Vec2, b: Vec2, amount: number, sign: number, steps = 4): Vec2[] {
+  const chord = sub(b, a);
+  const length = len(chord);
+  if (length === 0 || amount === 0) return [b];
+  const n = normalize({ x: -chord.y, y: chord.x });
+  const out: Vec2[] = [];
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const bulge = Math.sin(Math.PI * t) * amount * length * sign;
+    const p = lerpVec(a, b, t);
+    out.push({ x: p.x + n.x * bulge, y: p.y + n.y * bulge });
+  }
+  return out;
+}
+
+/**
+ * Un flanc complet, de la fleche au tronc.
+ *
+ * Tire independamment pour chaque cote : c'est la source principale du
+ * caractere dessine.
+ */
+function buildFlank(
+  side: 1 | -1,
+  opt: ResolvedFir,
+  rng: Rng,
+): { points: Vec2[]; branches: Branch[] } {
   const m = metricsOf(opt);
   const n = opt.tiers;
-
-  // Le dernier etage laisse la place a la jupe qui rejoint le tronc.
   const skirt = 0.55;
   const span = n + skirt;
-
-  interface Step {
-    tip: Vec2;
-    notch: Vec2;
-  }
-
-  const steps: Step[] = [];
-  for (let i = 0; i < n; i++) {
-    const f = (i + 1) / span;
-    const halfWidth = m.maxHalf * Math.pow((i + 1) / n, opt.taper) * (1 + rng.jitter(0.05));
-    const tierH = m.canopyH / span;
-    const tipY = -opt.height + m.canopyH * f + tierH * opt.droop * (1 + rng.jitter(0.25));
-    const tip: Vec2 = { x: halfWidth, y: tipY };
-    const notch: Vec2 = {
-      x: halfWidth * (1 - opt.notchDepth * (1 + rng.jitter(0.15))),
-      y: tipY - tierH * opt.notchRise * (1 + rng.jitter(0.15)),
-    };
-    steps.push({ tip, notch });
-  }
+  const tierH = m.canopyH / span;
+  const a = opt.asymmetry;
 
   const apex: Vec2 = { x: 0, y: -opt.height };
-  const right: Vec2[] = [];
-  for (const step of steps) {
-    right.push(step.tip, step.notch);
+  const points: Vec2[] = [];
+  const branches: Branch[] = [];
+  let from = apex;
+
+  for (let i = 0; i < n; i++) {
+    const f = ((i + 1) / span) * (1 + rng.jitter(0.05 * a));
+    const halfWidth =
+      m.maxHalf * Math.pow((i + 1) / n, opt.taper) * (1 + rng.jitter(0.12 * a));
+    const tipY =
+      -opt.height + m.canopyH * f + tierH * opt.droop * (1 + rng.jitter(0.3 * a));
+
+    const tip: Vec2 = { x: side * halfWidth, y: tipY };
+    const notch: Vec2 = {
+      x: side * halfWidth * (1 - opt.notchDepth * (1 + rng.jitter(0.2 * a))),
+      y: tipY - tierH * opt.notchRise * (1 + rng.jitter(0.35 * a)),
+    };
+
+    // Descente vers la pointe : creusee vers l'interieur, ce qui affute la
+    // fleche et les pointes au lieu de les arrondir.
+    points.push(...bowedEdge(from, tip, opt.bow * (1 + rng.jitter(0.3)), side));
+    branches.push({ from, tip, notch });
+
+    if (i < n - 1) {
+      // Dessous de branche : il s'affaisse au lieu de remonter droit.
+      points.push(...bowedEdge(tip, notch, opt.bow * 0.8 * (1 + rng.jitter(0.4)), side, 3));
+      from = notch;
+    }
   }
-  // Le dernier point utile est la pointe basse : on retire son encoche.
-  right.pop();
 
   // Jupe : la derniere pointe redescend vers le sommet du tronc.
-  const skirtEnd: Vec2 = { x: m.trunkHalf, y: -m.trunkH };
+  const lastTip = branches[branches.length - 1]?.tip ?? apex;
+  const skirtEnd: Vec2 = {
+    x: side * m.trunkHalf,
+    y: -m.trunkH,
+  };
+  points.push(...bowedEdge(lastTip, skirtEnd, opt.bow * 0.6, side, 3));
+  points.push({ x: side * m.trunkHalf * 1.15, y: 0 });
 
-  return [
-    apex,
-    ...right,
-    skirtEnd,
-    { x: m.trunkHalf * 1.15, y: 0 },
-    { x: -m.trunkHalf * 1.15, y: 0 },
-    { x: -skirtEnd.x, y: skirtEnd.y },
-    ...right.map((p) => ({ x: -p.x, y: p.y })).reverse(),
-  ];
+  // La jupe se comporte comme un dernier dessous de branche pour l'ombrage,
+  // mais avec un axe raccourci : sinon ses traits balaient toute la hauteur de
+  // l'etage et forment un eventail.
+  if (branches.length > 0) {
+    const last = branches[branches.length - 1] as Branch;
+    branches.push({
+      from: lerpVec(last.tip, last.from, 0.45),
+      tip: last.tip,
+      notch: skirtEnd,
+    });
+  }
+
+  return { points, branches };
+}
+
+interface Silhouette {
+  outline: Vec2[];
+  left: Branch[];
+  right: Branch[];
+}
+
+function buildSilhouette(opt: ResolvedFir, rng: Rng): Silhouette {
+  const right = buildFlank(1, opt, rng.fork("flanc-droit"));
+  // Le flanc gauche a sa propre seed : aucun risque de retomber sur un miroir.
+  const left =
+    opt.asymmetry > 0
+      ? buildFlank(-1, opt, rng.fork("flanc-gauche"))
+      : (() => {
+          const mirrored = buildFlank(1, opt, rng.fork("flanc-droit"));
+          const flip = (p: Vec2): Vec2 => ({ x: -p.x, y: p.y });
+          return {
+            points: mirrored.points.map(flip),
+            branches: mirrored.branches.map((b) => ({
+              from: flip(b.from),
+              tip: flip(b.tip),
+              notch: flip(b.notch),
+            })),
+          };
+        })();
+
+  return {
+    outline: [
+      { x: 0, y: -opt.height },
+      ...right.points,
+      ...[...left.points].reverse(),
+    ],
+    right: right.branches,
+    left: left.branches,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Ombre : des traits suspendus sous les branches
+// ---------------------------------------------------------------------------
+
+/**
+ * Direction de l'ombre.
+ *
+ * Sur un arbre, la lumiere rasante ne cree pas une ombre "en bas" mais une
+ * ombre "a droite" : on aplatit fortement la composante verticale.
+ */
+function shadowDirection(opt: ResolvedFir): Vec2 {
+  const d = dirFromAngle(opt.lightAngleDeg + 180 + opt.lean);
+  const flatten = opt.style === "tiers" ? 0.8 : 0.3;
+  return normalize({ x: d.x, y: d.y * flatten });
+}
+
+/**
+ * Traits d'ombre accroches sous un etage de branches.
+ *
+ * Ils partent du dessous de la branche et remontent vers l'interieur dans
+ * l'axe de la branche : longs pres de la pointe, courts pres du tronc. C'est
+ * ce qui fait lire le volume, la ou un remplissage a angle constant fait lire
+ * une trame.
+ */
+function underBranchStrokes(
+  branches: readonly Branch[],
+  outline: readonly Vec2[],
+  opt: ResolvedFir,
+  rng: Rng,
+  density = 1,
+): Vec2[][] {
+  if (opt.shade <= 0 || density <= 0) return [];
+  const strokes: Vec2[][] = [];
+  const margin = opt.penWidth * 1.4;
+
+  for (const branch of branches) {
+    const edge = sub(branch.notch, branch.tip);
+    const edgeLen = len(edge);
+    const axis = sub(branch.from, branch.tip);
+    const axisLen = len(axis);
+    if (edgeLen < opt.penWidth * 3 || axisLen === 0) continue;
+
+    const baseDir = normalize(axis);
+    const m = metricsOf(opt);
+    const count = clamp(
+      Math.round(
+        lerp(3, 8, opt.shade) * density * (edgeLen / Math.max(4, m.maxHalf * 0.5)),
+      ),
+      density < 1 ? 0 : 1,
+      12,
+    );
+
+    for (let k = 0; k < count; k++) {
+      if (rng.next() > 0.94) continue; // la main saute un trait de temps en temps
+      const t = (k + 0.5) / count + rng.jitter(0.06);
+      const base = lerpVec(branch.tip, branch.notch, clamp(t, 0, 1));
+      const dir = rotate(baseDir, rng.jitter(0.13));
+
+      // On decolle du contour pour ne pas venir souder le trait dessus.
+      const start = {
+        x: base.x + dir.x * margin,
+        y: base.y + dir.y * margin,
+      };
+      // Long pres de la pointe, court pres du tronc.
+      const profile = lerp(1, 0.3, clamp(t, 0, 1)) * (1 + rng.jitter(0.28));
+      let length = axisLen * 0.48 * profile * (density < 1 ? 0.7 : 1);
+
+      // Garde-fou : le trait ne doit jamais sortir de la silhouette.
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const end = { x: start.x + dir.x * length, y: start.y + dir.y * length };
+        if (pointInPolygon(end, outline) && distanceToPolygon(end, outline) > margin) break;
+        length *= 0.6;
+      }
+      if (length < opt.penWidth * 2) continue;
+
+      strokes.push([
+        start,
+        { x: start.x + dir.x * length, y: start.y + dir.y * length },
+      ]);
+    }
+  }
+  return strokes;
 }
 
 // ---------------------------------------------------------------------------
@@ -267,9 +485,9 @@ function buildTier(index: number, opt: ResolvedFir, rng: Rng): Tier {
   const yTop = -m.trunkH - m.canopyH * fTop;
   const tierH = yBottom - yTop;
 
-  const halfWidth = m.maxHalf * Math.pow(1 - fBottom, opt.taper) * (1 + rng.jitter(0.05));
-  const droop = tierH * opt.droop * 2.2 * (1 + rng.jitter(0.18));
-  const tooth = tierH * 0.16 * (1 + rng.jitter(0.2));
+  const halfWidth = m.maxHalf * Math.pow(1 - fBottom, opt.taper) * (1 + rng.jitter(0.08));
+  const droop = tierH * opt.droop * 1.2 * (1 + rng.jitter(0.2));
+  const tooth = tierH * 0.16 * (1 + rng.jitter(0.25));
 
   // Bord inferieur : petites dents, l'ensemble plongeant vers les pointes.
   const teeth = clamp(2 * Math.round(halfWidth / Math.max(1.6, m.maxHalf * 0.2)), 4, 16);
@@ -278,26 +496,21 @@ function buildTier(index: number, opt: ResolvedFir, rng: Rng): Tier {
   for (let j = 0; j <= teeth; j++) {
     const u = -1 + (2 * j) / teeth;
     const isTip = j % 2 === 0;
-    const y = yBottom + droop * u * u - (isTip ? 0 : tooth * (1 + rng.jitter(0.25)));
-    const point = { x: u * halfWidth, y };
+    const y = yBottom + droop * u * u - (isTip ? 0 : tooth * (1 + rng.jitter(0.3)));
+    const point = { x: u * halfWidth * (1 + rng.jitter(0.03)), y };
     bottom.push(point);
     if (isTip) tips.push(point);
   }
 
-  const apex: Vec2 = { x: 0, y: yTop };
-  const bow = halfWidth * 0.1;
-  const flank = (to: Vec2, sign: number): Vec2[] =>
-    [1, 2].map((s) => {
-      const t = s / 3;
-      return {
-        x: lerp(apex.x, to.x, t) + sign * bow * Math.sin(Math.PI * t),
-        y: lerp(apex.y, to.y, t),
-      };
-    });
-
+  const apex: Vec2 = { x: rng.jitter(halfWidth * 0.06), y: yTop };
   const left = bottom[0] as Vec2;
   const right = bottom[bottom.length - 1] as Vec2;
-  const outline = [apex, ...flank(left, 1), ...bottom, ...flank(right, -1).reverse()];
+  const outline = [
+    apex,
+    ...bowedEdge(apex, left, opt.bow * 0.8, 1, 3),
+    ...bottom.slice(1, -1),
+    ...bowedEdge(right, apex, opt.bow * 0.8, 1, 3).slice(0, -1),
+  ];
   const slopeAngleDeg = (Math.atan2(right.y - apex.y, right.x - apex.x) * 180) / Math.PI;
 
   return { outline, apex, bottomY: yBottom, halfWidth, slopeAngleDeg, tips };
@@ -311,33 +524,17 @@ function buildTrunk(opt: ResolvedFir, rng: Rng): Vec2[] {
   const flare = half * 1.9;
   return [
     { x: -flare, y: 0 },
-    { x: -half * 1.1, y: top * 0.45 },
+    { x: -half * 1.1 * (1 + rng.jitter(0.1)), y: top * 0.45 },
     { x: -half * 0.85, y: top },
     { x: half * 0.85, y: top },
-    { x: half * 1.1, y: top * 0.45 },
+    { x: half * 1.1 * (1 + rng.jitter(0.1)), y: top * 0.45 },
     { x: flare, y: 0 },
   ];
 }
 
 // ---------------------------------------------------------------------------
-// Textures et details
+// Textures generiques (style "tiers")
 // ---------------------------------------------------------------------------
-
-/**
- * Direction de l'ombre.
- *
- * Sur un arbre, la lumiere rasante ne cree pas une ombre "en bas" mais une
- * ombre "a droite" : on aplatit fortement la composante verticale, sinon la
- * texture s'accumule dans le bas du feuillage et le sommet reste vide.
- */
-function shadowDirection(opt: ResolvedFir): Vec2 {
-  const d = dirFromAngle(opt.lightAngleDeg + 180 + opt.lean);
-  // Un etage isole est une forme large et plate : son ombre garde une vraie
-  // composante verticale, alors que la silhouette entiere s'ombre par la
-  // droite.
-  const flatten = opt.style === "tiers" ? 0.8 : 0.3;
-  return normalize({ x: d.x, y: d.y * flatten });
-}
 
 /**
  * Echelle de la texture.
@@ -391,12 +588,11 @@ function stippleNodes(
 }
 
 /**
- * Hachures : l'ombrage par defaut.
+ * Hachures paralleles pour les etages empiles.
  *
- * Traits paralleles alignes sur la pente des branches, limites au cote oppose
- * a la lumiere. La valeur (clair/fonce) ne vient QUE de l'ecartement ; au-dela
- * d'un certain assombrissement on ajoute une seconde famille croisee dans le
- * coeur de l'ombre plutot que de resserrer jusqu'a l'aplat.
+ * La valeur ne vient QUE de l'ecartement ; au-dela d'un certain
+ * assombrissement on ajoute une seconde famille croisee dans le coeur de
+ * l'ombre plutot que de resserrer jusqu'a l'aplat.
  */
 function hatchNodes(
   polygon: readonly Vec2[],
@@ -407,15 +603,13 @@ function hatchNodes(
 ): SvgNode[] {
   if (opt.shade <= 0) return [];
 
-  const perTier = opt.style === "tiers" ? 0.85 : 1;
-  const spacing = textureSpacing(opt, lerp(7, 3.2, opt.shade) * perTier);
+  const spacing = textureSpacing(opt, lerp(7, 3.2, opt.shade) * 0.85);
   const shadowDir = shadowDirection(opt);
   const box = boundsOf(polygon);
   const center: Vec2 = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   // Profondeur mesuree sur la LARGEUR : l'ombre progresse lateralement.
   const reach = box.width * 0.5;
 
-  /** Une famille de traits paralleles, coupee a `depth` dans l'ombre. */
   const family = (angle: number, step: number, depth: number): Segment[] => {
     const raw = hatchPolygon(polygon, {
       angleDeg: angle,
@@ -441,7 +635,6 @@ function hatchNodes(
 
   const segments = family(angleDeg, spacing, 0.05);
   if (opt.shade > 0.72) {
-    // Coeur de l'ombre : seconde famille croisee, plus lache.
     segments.push(...family(angleDeg + 58, spacing * 1.5, 0.45));
   }
   if (segments.length === 0) return [];
@@ -469,6 +662,10 @@ function textureNodes(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Details
+// ---------------------------------------------------------------------------
+
 /** Petites touffes d'herbe au pied, comme les reperes au sol de la reference. */
 function buildGroundTufts(opt: ResolvedFir, rng: Rng): Vec2[][] {
   const scale = opt.height / DEFAULTS.height;
@@ -489,22 +686,23 @@ function buildGroundTufts(opt: ResolvedFir, rng: Rng): Vec2[][] {
 }
 
 /** Nervure centrale et amorces de branches, visibles sur les gros sujets. */
-function buildInnerBranches(opt: ResolvedFir, rng: Rng): Vec2[][] {
-  const m = metricsOf(opt);
+function buildInnerBranches(
+  branches: readonly Branch[],
+  opt: ResolvedFir,
+  rng: Rng,
+): Vec2[][] {
   const strokes: Vec2[][] = [];
-  const n = opt.tiers;
-  const span = n + 0.55;
-
-  for (let i = 1; i < n; i++) {
-    if (!rng.bool(0.7)) continue;
-    const f = (i + 0.5) / span;
-    const y = -opt.height + m.canopyH * f;
-    const halfWidth = m.maxHalf * Math.pow((i + 0.5) / n, opt.taper);
-    const side = rng.bool() ? 1 : -1;
-    const l = halfWidth * rng.range(0.35, 0.65);
+  for (const branch of branches) {
+    if (!rng.bool(0.5)) continue;
+    const axis = sub(branch.from, branch.tip);
+    const l = len(axis);
+    if (l < opt.height * 0.08) continue;
+    const dir = normalize(axis);
+    const start = lerpVec(branch.tip, branch.from, rng.range(0.12, 0.3));
+    const length = l * rng.range(0.3, 0.55);
     strokes.push([
-      { x: side * halfWidth * 0.1, y: y - l * 0.4 },
-      { x: side * l, y },
+      start,
+      { x: start.x + dir.x * length, y: start.y + dir.y * length },
     ]);
   }
   return strokes;
@@ -526,8 +724,8 @@ export function createFir(options: FirOptions = {}): Component {
 
   const ink = (phase: number, jitterScale = 1): InkOptions => ({
     jitter: opt.jitter * jitterScale,
-    sampleStep: Math.max(1.8, opt.height * 0.035),
-    frequency: 0.1,
+    sampleStep: clamp(opt.height * 0.03, 1.6, 5),
+    frequency: 0.035,
     seed: `${opt.seed}::ink`,
     phase,
   });
@@ -548,28 +746,60 @@ export function createFir(options: FirOptions = {}): Component {
   }
 
   if (opt.style === "silhouette") {
-    const outline = tiltAll(buildSilhouette(opt, shapeRng));
+    const silhouette = buildSilhouette(opt, shapeRng);
+    const outline = tiltAll(silhouette.outline);
     outlinePoints.push(...outline);
 
-    // Le contour est le seul trait que l'on peut appuyer, en le repassant.
+    // Le trace tremble est calcule UNE fois : le blanc d'occlusion epouse
+    // exactement le trait visible, au lieu d'etre un polygone parallele.
+    const inked = jitterPolyline(outline, ink(3), true);
     children.push(
-      path(
-        strokePasses(outline, opt.outlinePasses, ink(3), {
-          closed: true,
-          penWidth: opt.penWidth,
-        }),
-        { fill: PAPER },
-      ),
+      path(polylineToPath(inked, true), { fill: PAPER, stroke: "none" }),
     );
 
+    for (let pass = 0; pass < opt.outlinePasses; pass++) {
+      const runs = inkRuns(
+        outline,
+        {
+          ...ink(3),
+          offset: -pass * opt.penWidth,
+          gaps: opt.gaps,
+          overshoot: opt.overshoot * opt.penWidth,
+        },
+        true,
+      );
+      children.push(path(runsToPath(runs)));
+    }
+
+    // L'ombre porte sur le flanc oppose a la lumiere ; le flanc eclaire n'en
+    // recoit que quelques traits, juste assez pour que le dessin ne soit pas a
+    // moitie vide.
+    const dark = shadowDirection(opt).x >= 0 ? silhouette.right : silhouette.left;
+    const bright = dark === silhouette.right ? silhouette.left : silhouette.right;
+    const shading = [
+      ...underBranchStrokes(dark, silhouette.outline, opt, textureRng),
+      ...underBranchStrokes(bright, silhouette.outline, opt, textureRng, 0.3),
+    ];
+    if (opt.texture === "hatch" && shading.length > 0) {
+      const d = shading
+        .map((stroke, i) =>
+          inkPolyline(tiltAll(stroke), {
+            ...ink(500 + i * 31, 0.7),
+            overshoot: opt.penWidth * 0.8,
+          }),
+        )
+        .join(" ");
+      children.push(path(d));
+    } else if (opt.texture === "stipple") {
+      children.push(...stippleNodes(outline, opt, textureRng, ink(7, 0.5)));
+    }
+
     if (opt.detail >= 2) {
-      const d = buildInnerBranches(opt, detailRng)
+      const d = buildInnerBranches([...silhouette.left, ...silhouette.right], opt, detailRng)
         .map((b, i) => inkPolyline(tiltAll(b), ink(400 + i * 29, 0.6)))
         .join(" ");
       if (d) children.push(path(d));
     }
-
-    children.push(...textureNodes(outline, opt, textureRng, ink(7, 0.5), 30 + opt.lean));
   } else {
     const trunk = tiltAll(buildTrunk(opt, shapeRng));
     outlinePoints.push(...trunk);
@@ -581,14 +811,24 @@ export function createFir(options: FirOptions = {}): Component {
       const outline = tiltAll(tier.outline);
       outlinePoints.push(...outline);
 
+      const inked = jitterPolyline(outline, ink(i * 37 + 3), true);
       const parts: SvgNode[] = [
-        path(
-          strokePasses(outline, opt.outlinePasses, ink(i * 37 + 3), {
-            closed: true,
-            penWidth: opt.penWidth,
-          }),
-          { fill: PAPER },
-        ),
+        path(polylineToPath(inked, true), { fill: PAPER, stroke: "none" }),
+      ];
+      for (let pass = 0; pass < opt.outlinePasses; pass++) {
+        parts.push(
+          path(
+            runsToPath(
+              inkRuns(
+                outline,
+                { ...ink(i * 37 + 3), offset: -pass * opt.penWidth, gaps: opt.gaps },
+                true,
+              ),
+            ),
+          ),
+        );
+      }
+      parts.push(
         ...textureNodes(
           outline,
           opt,
@@ -596,25 +836,7 @@ export function createFir(options: FirOptions = {}): Component {
           ink(i * 53 + 7, 0.5),
           tier.slopeAngleDeg + opt.lean,
         ),
-      ];
-
-      if (opt.detail >= 2) {
-        const d = tier.tips
-          .filter((tip) => Math.abs(tip.x) > tier.halfWidth * 0.3 && detailRng.bool(0.5))
-          .map((tip, k) => {
-            const inward = -Math.sign(tip.x);
-            const l = detailRng.range(0.2, 0.35) * tier.halfWidth;
-            return inkPolyline(
-              tiltAll([
-                { x: tip.x + inward * l * 0.15, y: tip.y - opt.penWidth },
-                { x: tip.x + inward * l, y: tip.y - l * 0.7 },
-              ]),
-              ink(i * 71 + k * 19, 0.5),
-            );
-          })
-          .join(" ");
-        if (d) parts.push(path(d));
-      }
+      );
 
       children.push(group({ class: "fir-tier", "data-tier": i }, parts));
     }
@@ -631,7 +853,7 @@ export function createFir(options: FirOptions = {}): Component {
     groundRadius: m.maxHalf * 0.8,
     height: bounds.height,
     penWidth: opt.penWidth,
-    padding: opt.penWidth * opt.outlinePasses + opt.jitter * 2,
+    padding: opt.penWidth * opt.outlinePasses + opt.jitter * 2 + opt.overshoot,
     meta: { ...opt },
   });
 }
@@ -643,14 +865,15 @@ export const FIR_PRESETS: Record<string, FirOptions> = {
   eleve: { height: 165, widthRatio: 0.36, taper: 1, tiers: 6 },
   trapu: { height: 95, widthRatio: 0.6, taper: 0.7, notchDepth: 0.4, shade: 0.6 },
   fleche: { height: 150, widthRatio: 0.3, taper: 1.15, tiers: 6, shade: 0.5 },
-  esquisse: { jitter: 0.7, shade: 0.3, ground: false },
-  net: { jitter: 0, shade: 0.5 },
+  esquisse: { jitter: 1, gaps: 0.14, overshoot: 4, shade: 0.4, ground: false },
+  net: { jitter: 0, gaps: 0, overshoot: 0, shade: 0.5, bow: 0.04, asymmetry: 0.2 },
   detaille: { detail: 2, shade: 0.7, height: 140 },
   // Contour appuye : deux passes collees, jamais un trait plus epais.
   "contour-appuye": { outlinePasses: 2 },
-  "ombre-dense": { shade: 0.9 },
+  "ombre-dense": { shade: 0.95 },
   pointille: { texture: "stipple" },
   nu: { texture: "none", ground: false },
+  symetrique: { asymmetry: 0, bow: 0, jitter: 0, gaps: 0, overshoot: 0 },
   etages: { style: "tiers", height: 140, shade: 0.55 },
   "etages-pointilles": { style: "tiers", texture: "stipple", height: 140 },
 };

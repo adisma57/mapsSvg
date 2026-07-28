@@ -62,6 +62,31 @@ remplit rien : en mode `--plot`, les recouvrements entre entités redeviennent
 visibles. Les résoudre géométriquement (élimination des parties cachées) est un
 travail à faire au niveau du compositeur de carte, pas des entités.
 
+## Ce qui fait un dessin plutôt qu'un tracé
+
+Trois signatures trahissent immédiatement la machine. Le générateur les traite
+comme des règles, pas comme des réglages :
+
+1. **Aucune symétrie.** Les deux flancs sont tirés indépendamment — largeurs,
+   hauteurs de pointes, profondeurs d'encoches diffèrent d'un côté à l'autre.
+   Un arbre miroir se repère au premier coup d'œil ; comparez les variantes
+   `standard` et `symetrique` sur la planche de contact. `asymmetry: 0` rétablit
+   le miroir si on en veut un.
+2. **Aucune arête droite.** Chaque descente vers une pointe est creusée vers
+   l'intérieur (ce qui affûte la flèche au lieu de l'arrondir), chaque dessous de
+   branche s'affaisse. Réglé par `bow`.
+3. **L'ombre suit la forme.** Ce n'est pas un remplissage calculé sur la
+   silhouette entière mais des traits suspendus sous chaque étage de branches,
+   dans l'axe de la branche, longs près de la pointe et courts près du tronc —
+   la façon dont on ombre réellement un conifère à la plume. Le flanc éclairé
+   n'en reçoit que quelques-uns, juste assez pour que le dessin ne soit pas à
+   moitié vide.
+
+S'y ajoute le geste, dans `src/core/ink.ts` : la ligne **dérive** lentement
+(bruit basse fréquence) au lieu de vibrer, la plume **se lève** par moments
+(`gaps`), et le contour **dépasse** son point de fermeture au lieu de se refermer
+pile (`overshoot`).
+
 ## Le générateur de sapins
 
 ```ts
@@ -83,10 +108,10 @@ Deux morphologies :
 - **`tiers`** — étages triangulaires empilés, remplis en blanc opaque et se
   masquant les uns les autres. Plus riche, pour les sujets de premier plan.
 
-Deux textures : `hatch` (défaut — hachures parallèles alignées sur la pente des
-branches, croisées dans le cœur de l'ombre), `stipple` (points et tirets courts,
-tous tracés à la largeur de la plume), ou `none`. Dans les deux cas la texture se
-pose du côté opposé à la lumière.
+Trois textures : `hatch` (défaut — traits d'ombre suspendus sous les branches en
+style `silhouette`, hachures parallèles croisées en style `tiers`), `stipple`
+(points et tirets courts, tous tracés à la largeur de la plume), ou `none`. Dans
+tous les cas la matière se pose du côté opposé à la lumière.
 
 ### Paramètres principaux
 
@@ -98,9 +123,13 @@ pose du côté opposé à la lumière.
 | `tiers` | auto | Nombre d'étages de branches (auto d'après la hauteur). |
 | `taper` | `0.85` | Profil du cône : < 1 trapu, > 1 élancé. |
 | `notchDepth` / `notchRise` | `0.52` / `0.15` | Géométrie des encoches entre étages. |
-| `droop` | `0.12` | Plongée des pointes de branches. |
+| `droop` | `0.22` | Plongée des pointes de branches. |
+| `bow` | `0.06` | Galbe des arêtes ; `0` donne des segments droits. |
+| `asymmetry` | `1` | Divergence entre les deux flancs ; `0` = miroir parfait. |
 | `shade` | `0.55` | Densité de la texture d'ombre, 0 à 1. |
-| `jitter` | `0.22` | Tremblé du trait ; `0` donne un tracé géométrique exact. |
+| `jitter` | `0.5` | Dérive du trait ; `0` donne un tracé géométrique exact. |
+| `gaps` | `0.05` | Proportion du contour où la plume se lève. |
+| `overshoot` | `2` | Dépassement au point de fermeture, en largeurs de plume. |
 | `penWidth` | `1` | Largeur de plume, unique pour tout le composant. |
 | `outlinePasses` | `1` | Passes du contour ; `2` = deux traits collés. |
 | `variation` | `0.7` | Dispersion des paramètres **non fournis** (voir ci-dessous). |
@@ -119,7 +148,8 @@ par défaut.
 
 Des variantes prêtes à l'emploi sont exposées dans `FIR_PRESETS` (`jeune`,
 `eleve`, `trapu`, `fleche`, `esquisse`, `net`, `detaille`, `contour-appuye`,
-`ombre-dense`, `pointille`, `nu`, `etages`…), utilisables en CLI via `--preset`.
+`ombre-dense`, `pointille`, `nu`, `symetrique`, `etages`…), utilisables en CLI
+via `--preset`.
 
 ## Architecture
 
@@ -127,7 +157,7 @@ Des variantes prêtes à l'emploi sont exposées dans `FIR_PRESETS` (`jeune`,
 src/
   core/
     rng.ts         PRNG déterministe (mulberry32) + sous-générateurs isolés
-    noise.ts       bruit de valeur 1D, cohérent, pour le trait tremblé
+    noise.ts       bruit de valeur 1D, cohérent, pour la dérive du trait
     geom.ts        vecteurs, projection isométrique, tests polygonaux
     pen.ts         la plume : épaisseur unique, écartements sûrs, encre
     ink.ts         géométrie exacte -> chemins SVG « à la plume », passes
@@ -142,7 +172,7 @@ src/
     render.ts      rend une entité en fichier SVG
     gallery.ts     planche de contact HTML
 test/
-  fir.test.ts      déterminisme, épaisseur unique, export traceur, calage au sol
+  fir.test.ts      déterminisme, épaisseur unique, asymétrie, export traceur
 ```
 
 ### Le contrat `Component`

@@ -50,14 +50,14 @@ test("variation: 0 fige completement la morphologie", () => {
 });
 
 test("l'arbre est pose sur le sol, origine au pied", () => {
-  const tree = createFir({ seed: "sol", height: 120, ground: false });
-  // La bbox monte au-dessus de l'origine et ne descend pas dessous, a la
-  // tolerance du trait et du tremble pres.
-  const margin = Number(tree.meta.penWidth) + 2;
+  const height = 120;
+  const tree = createFir({ seed: "sol", height, ground: false });
+  // La bbox monte au-dessus de l'origine et ne descend quasiment pas dessous :
+  // seules les marges d'encre (tremble, depassement) debordent.
   assert.ok(tree.bbox.y < -100, "le feuillage doit s'elever au-dessus de y = 0");
   assert.ok(
-    tree.bbox.y + tree.bbox.height <= margin,
-    "rien ne doit depasser sous le sol",
+    tree.bbox.y + tree.bbox.height <= height * 0.06,
+    `le pied deborde de ${(tree.bbox.y + tree.bbox.height).toFixed(1)}`,
   );
 });
 
@@ -129,8 +129,23 @@ test("l'export traceur ne contient aucun remplissage", () => {
 });
 
 test("shade: 0 supprime toute texture", () => {
-  const tree = createFir({ seed: "nu", shade: 0, ground: false, detail: 1 });
-  // Contour + rien d'autre : un seul <path> dans le groupe.
-  const paths = tree.node.children.filter((c) => c.tag === "path");
-  assert.equal(paths.length, 1);
+  const countPaths = (shade: number): number =>
+    createFir({ seed: "nu", shade, ground: false, detail: 1 }).node.children.filter(
+      (c) => c.tag === "path",
+    ).length;
+
+  // Sans ombre : le blanc d'occlusion et le contour, rien d'autre.
+  assert.equal(countPaths(0), 2);
+  assert.ok(countPaths(0.6) > 2, "l'ombre doit ajouter des traces");
+});
+
+test("les deux flancs ne sont pas symetriques", () => {
+  // Un arbre miroir est centre au pixel pres ; un arbre dessine ne l'est pas.
+  const base = { seed: "asym", variation: 0, jitter: 0, ground: false } as const;
+  const centreOf = (asymmetry: number): number => {
+    const c = createFir({ ...base, asymmetry });
+    return Math.abs(c.bbox.x + c.bbox.width / 2);
+  };
+  assert.ok(centreOf(0) < 0.01, "asymmetry: 0 doit rester miroir");
+  assert.ok(centreOf(1) > 0.2, "asymmetry: 1 doit rompre le miroir");
 });
